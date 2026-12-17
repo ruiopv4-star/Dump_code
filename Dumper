@@ -1,0 +1,1733 @@
+-- Delta Game Dumper v5 (Mobile Friendly) -- เจาะลึกสุด
+-- ต่อยอดจาก v4: UI/รูปแบบไฟล์เดิมยังเหมือนเดิม เพิ่ม:
+--   1) Source GAME   : decompile เฉพาะสคริปต์ของเกม (ตัดของ Roblox/PlayerModule/ตัวละครผู้เล่นอื่นทิ้ง) + ตัดซอร์สซ้ำ + index
+--   2) MODULES       : require โมดูลที่ถูกโหลดแล้ว แล้วเขียนค่าตาราง (Config/ค่าคงที่) ลง _Modules.lua
+--   3) REMOTE MAP    : remote ตัวไหนมีสคริปต์ไหนรับ (getconnections) + ตอน SPY บอกว่าสคริปต์ไหนยิง (getcallingscript)
+--   4) STRUCTURE+    : พร็อพเพอร์ตี้ constraint/force/seat ฯลฯ, สรุป Attribute/Tag ทั้งแมพ, Nil instances, Chat/Material
+--   5) ENV+          : ข้อมูลเกม (ผู้สร้าง/คำอธิบาย), การตั้งค่า Streaming/Players/StarterPlayer, ฟังก์ชัน executor ที่มี
+--   6) STREAM SWEEP  : (เฉพาะแมพที่เปิด StreamingEnabled) เดินสแกนรอบตัวเพื่อดึงชิ้นส่วนที่ยังไม่โหลดมาเขียนเพิ่ม
+--   7) SPY+          : Remote ขาออกพร้อม caller, จำกัดความถี่+สรุปท้ายไฟล์, ProximityPrompt/ClickDetector/Bindable/Tool, Attribute ผู้เล่น
+-- ไฟล์ผลลัพธ์อยู่ในโฟลเดอร์ "Game Dumps":
+--   <ชื่อเกม>_<PlaceId>.lua                = โครงสร้าง
+--   <ชื่อเกม>_<PlaceId>_Scripts_NN.lua     = ซอร์สโค้ด
+--   <ชื่อเกม>_<PlaceId>_ScriptsIndex.lua   = รายชื่อสคริปต์ที่ดึง (สำเร็จ/ล้มเหลว/ซ้ำ)
+--   <ชื่อเกม>_<PlaceId>_Modules.lua        = ค่าที่โมดูลคืนมา
+--   <ชื่อเกม>_<PlaceId>_Spy_<เวลา>.lua     = log จากปุ่ม SPY
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Lighting = game:GetService("Lighting")
+local SoundService = game:GetService("SoundService")
+local Workspace = game:GetService("Workspace")
+local StarterGui = game:GetService("StarterGui")
+local StarterPlayer = game:GetService("StarterPlayer")
+local MarketplaceService = game:GetService("MarketplaceService")
+local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
+
+local function tryService(name)
+	local ok, svc = pcall(function() return game:GetService(name) end)
+	return ok and svc or nil
+end
+local ReplicatedFirst = tryService("ReplicatedFirst")
+local StarterPack = tryService("StarterPack")
+local Teams = tryService("Teams")
+local CollectionService = tryService("CollectionService")
+local ChatService = tryService("Chat")
+local TextChatService = tryService("TextChatService")
+local MaterialService = tryService("MaterialService")
+
+local LocalPlayer = Players.LocalPlayer
+local ROOT_FOLDER = "Game Dumps"
+
+-- ==========================================
+-- ตั้งค่า (แก้ตรงนี้ได้)
+-- ==========================================
+local DUMP_CONFIG = {
+	Depth = {
+		Workspace = 12,
+		ReplicatedStorage = 14,
+		ReplicatedFirst = 10,
+		Lighting = 8,
+		SoundService = 8,
+		StarterGui = 10,
+		StarterPlayer = 10,
+		StarterPack = 8,
+		Teams = 4,
+		Chat = 6,
+		TextChatService = 6,
+		MaterialService = 4,
+		LocalPlayer = 8,
+		PlayerGui = 10,
+	},
+	FullCFrame = true,
+	IncludeAssets = true,
+	MaxPathGuard = 100,
+	MaxStringLen = 200,       -- ตัดข้อความยาวใน Text/Value (ไบต์)
+	DecompileTimeout = 8,     -- วินาทีต่อสคริปต์
+	RequireTimeout = 3,       -- วินาทีต่อโมดูล
+	SourceChunkBytes = 3000000,
+	NilRootLimit = 1500,
+	ModuleMaxDepth = 6,
+	ModuleMaxKeys = 120,
+	ModuleMaxLines = 1500,
+	-- สคริปต์ที่มี path ตรงคำพวกนี้จะไม่ถูก decompile ทุกโหมด
+	ExcludeSourcePaths = { "CoreGui", "CorePackages", "RobloxGui", "_Index", ".wally", ".spec", ".test" },
+	-- ตัดเพิ่มเฉพาะโหมด GAME (สคริปต์มาตรฐานของ Roblox ที่ไม่มีอะไรเกี่ยวกับเกม)
+	NoisePaths = { ".playermodule", "rbxcharactersounds", ".chatscript", ".bubblechat", ".rbxcharactersounds" },
+	DefaultCharScripts = { Animate = true, Health = true, RbxCharacterSounds = true, Sound = true, Pose = true },
+}
+
+-- ==========================================
+-- ความสามารถของ Executor
+-- ==========================================
+local hasWriteFile = type(writefile) == "function"
+local hasAppendFile = type(appendfile) == "function"
+local hasFolder = type(isfolder) == "function" and type(makefolder) == "function"
+local hasDecompile = type(decompile) == "function"
+local hasNilInstances = type(getnilinstances) == "function"
+local hasLoadedModules = type(getloadedmodules) == "function"
+local hasHookMeta = type(hookmetamethod) == "function" and type(getnamecallmethod) == "function"
+local hasGetConnections = type(getconnections) == "function"
+local hasCallingScript = type(getcallingscript) == "function"
+local hasBytecode = type(getscriptbytecode) == "function"
+
+local function getUiParent()
+	if gethui then
+		local ok, hui = pcall(gethui)
+		if ok and typeof(hui) == "Instance" then return hui end
+	end
+	if LocalPlayer then
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if pg then return pg end
+	end
+	return CoreGui
+end
+
+local function ensureDir(path)
+	if not hasFolder then return true end
+	local cur = ""
+	for _, seg in ipairs(string.split(path, "/")) do
+		if seg ~= "" then
+			cur = cur == "" and seg or (cur .. "/" .. seg)
+			if not isfolder(cur) then pcall(makefolder, cur) end
+		end
+	end
+	return isfolder(path)
+end
+
+local function cleanFileName(name)
+	local s = tostring(name or "Game"):gsub('[<>:"/\\|?*]', "_")
+	s = s:gsub("%s+", "_")
+	if #s > 60 then s = string.sub(s, 1, 60) end
+	return s ~= "" and s or "Game"
+end
+
+local GAME_INFO = nil
+local function getGameTitle()
+	local title = "Place_" .. tostring(game.PlaceId)
+	local done, result = false, nil
+	task.spawn(function()
+		local ok, info = pcall(function() return MarketplaceService:GetProductInfoAsync(game.PlaceId) end)
+		if ok and type(info) == "table" then
+			GAME_INFO = info
+			if type(info.Name) == "string" and #info.Name > 0 then
+				result = info.Name
+			end
+		end
+		done = true
+	end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < 5 do task.wait(0.05) end
+	return result or title
+end
+
+-- อ่านชื่อ/พาธแบบไม่ใช้ namecall (ปลอดภัยเวลาอยู่ใน hook)
+local function getPath(inst)
+	local chain = {}
+	local cur = inst
+	local guard = 0
+	while cur and cur ~= game and guard < DUMP_CONFIG.MaxPathGuard do
+		guard += 1
+		local okN, n = pcall(function() return cur.Name end)
+		table.insert(chain, 1, okN and tostring(n) or "?")
+		local okP, p = pcall(function() return cur.Parent end)
+		cur = okP and p or nil
+	end
+	return table.concat(chain, ".")
+end
+
+-- ==========================================
+-- แปลงค่าเป็นข้อความ
+-- ==========================================
+local function escStr(s, maxLen)
+	s = tostring(s)
+	if maxLen and #s > maxLen then
+		local cut = maxLen
+		while cut > 0 do
+			local nb = string.byte(s, cut + 1) or 0
+			if nb >= 0x80 and nb < 0xC0 then cut -= 1 else break end
+		end
+		s = string.sub(s, 1, cut) .. "..."
+	end
+	s = s:gsub("\\", "\\\\"):gsub("\n", "\\n"):gsub("\r", "\\r"):gsub('"', '\\"')
+	return s
+end
+
+local function fmtVal(v)
+	local t = typeof(v)
+	if t == "string" then
+		return '"' .. escStr(v, DUMP_CONFIG.MaxStringLen) .. '"'
+	elseif t == "number" then
+		if v % 1 == 0 then return tostring(v) end
+		return string.format("%.4f", v)
+	elseif t == "boolean" then
+		return tostring(v)
+	elseif t == "Vector3" then
+		return string.format("Vector3.new(%.3f, %.3f, %.3f)", v.X, v.Y, v.Z)
+	elseif t == "Vector2" then
+		return string.format("Vector2.new(%.3f, %.3f)", v.X, v.Y)
+	elseif t == "CFrame" then
+		if DUMP_CONFIG.FullCFrame then
+			local c = { v:GetComponents() }
+			return string.format(
+				"CFrame.new(%.3f, %.3f, %.3f, %.4f, %.4f, %.4f, %.4f, %.4f, %.4f, %.4f, %.4f, %.4f)",
+				c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12]
+			)
+		end
+		local p = v.Position
+		return string.format("CFrame.new(%.3f, %.3f, %.3f)", p.X, p.Y, p.Z)
+	elseif t == "Color3" then
+		return string.format("Color3.fromRGB(%d, %d, %d)",
+			math.floor(v.R * 255 + 0.5), math.floor(v.G * 255 + 0.5), math.floor(v.B * 255 + 0.5))
+	elseif t == "UDim2" then
+		return string.format("UDim2.new(%.3f, %d, %.3f, %d)", v.X.Scale, v.X.Offset, v.Y.Scale, v.Y.Offset)
+	elseif t == "UDim" then
+		return string.format("UDim.new(%.3f, %d)", v.Scale, v.Offset)
+	elseif t == "NumberRange" then
+		return string.format("NumberRange.new(%.3f, %.3f)", v.Min, v.Max)
+	elseif t == "BrickColor" then
+		return "BrickColor.new(\"" .. v.Name .. "\")"
+	elseif t == "Rect" then
+		return string.format("Rect.new(%.1f, %.1f, %.1f, %.1f)", v.Min.X, v.Min.Y, v.Max.X, v.Max.Y)
+	elseif t == "PhysicalProperties" then
+		return string.format("PhysicalProperties(%.2f, %.2f, %.2f)", v.Density, v.Friction, v.Elasticity)
+	elseif t == "NumberSequence" then
+		return "NumberSequence(" .. tostring(#v.Keypoints) .. "pts)"
+	elseif t == "ColorSequence" then
+		return "ColorSequence(" .. tostring(#v.Keypoints) .. "pts)"
+	elseif t == "EnumItem" then
+		return tostring(v)
+	elseif t == "Instance" then
+		return "<Instance:" .. getPath(v) .. ">"
+	end
+	return "<" .. t .. ">"
+end
+
+-- ==========================================
+-- พร็อพเพอร์ตี้เฉพาะคลาส
+-- ==========================================
+local ASSET_SET = {
+	Material = true, MeshId = true, TextureID = true, TextureId = true, Texture = true, Image = true,
+	SoundId = true, AnimationId = true, Video = true, ShirtTemplate = true, PantsTemplate = true,
+	Graphic = true, ColorMap = true, NormalMap = true, RoughnessMap = true,
+}
+
+local PROP_GROUPS = {
+	{ "BasePart", { "Anchored", "CanCollide", "CanTouch", "CanQuery", "Transparency", "CFrame", "Position", "Size", "Color", "Material", "Massless", "CollisionGroup", "CustomPhysicalProperties" } },
+	{ "Part", { "Shape" } },
+	{ "MeshPart", { "MeshId", "TextureID" } },
+	{ "SpecialMesh", { "MeshId", "TextureId", "Scale" } },
+	{ "Model", { "PrimaryPart", "WorldPivot" } },
+	{ "Humanoid", { "Health", "MaxHealth", "WalkSpeed", "JumpPower", "JumpHeight", "UseJumpPower", "HipHeight", "RigType", "DisplayName", "PlatformStand", "Sit", "AutoRotate", "BreakJointsOnDeath", "RequiresNeck" } },
+	{ "Sound", { "SoundId", "Volume", "Looped", "Playing", "PlaybackSpeed", "RollOffMaxDistance", "TimeLength" } },
+	{ "Animation", { "AnimationId" } },
+	{ "ValueBase", { "Value" } },
+	{ "ProximityPrompt", { "Enabled", "ActionText", "ObjectText", "HoldDuration", "MaxActivationDistance", "RequiresLineOfSight", "KeyboardKeyCode", "Exclusivity" } },
+	{ "ClickDetector", { "MaxActivationDistance" } },
+	{ "GuiObject", { "Visible", "Position", "Size", "AnchorPoint", "BackgroundColor3", "BackgroundTransparency", "ZIndex", "LayoutOrder", "Rotation" } },
+	{ "TextLabel", { "Text", "TextColor3", "TextSize", "Font" } },
+	{ "TextButton", { "Text", "TextColor3", "TextSize", "Font" } },
+	{ "TextBox", { "Text", "PlaceholderText", "TextSize" } },
+	{ "ImageLabel", { "Image", "ImageColor3", "ImageTransparency" } },
+	{ "ImageButton", { "Image", "ImageColor3", "ImageTransparency" } },
+	{ "LayerCollector", { "Enabled", "DisplayOrder" } },
+	{ "BillboardGui", { "Adornee", "Size", "StudsOffset", "AlwaysOnTop", "MaxDistance" } },
+	{ "SurfaceGui", { "Adornee", "Face" } },
+	{ "UIStroke", { "Color", "Thickness", "Enabled", "Transparency" } },
+	{ "Highlight", { "Enabled", "FillColor", "OutlineColor", "FillTransparency", "OutlineTransparency", "DepthMode", "Adornee" } },
+	{ "JointInstance", { "Part0", "Part1", "Enabled", "C0", "C1" } },
+	{ "WeldConstraint", { "Part0", "Part1", "Enabled" } },
+	{ "Constraint", { "Enabled", "Attachment0", "Attachment1" } },
+	{ "VectorForce", { "Force", "RelativeTo", "ApplyAtCenterOfMass", "Attachment0" } },
+	{ "LinearVelocity", { "VectorVelocity", "MaxForce", "VelocityConstraintMode", "RelativeTo" } },
+	{ "AngularVelocity", { "AngularVelocity", "MaxTorque", "RelativeTo" } },
+	{ "AlignOrientation", { "MaxTorque", "Responsiveness", "Mode" } },
+	{ "AlignPosition", { "MaxForce", "Responsiveness", "Mode" } },
+	{ "HingeConstraint", { "ActuatorType", "AngularVelocity", "MotorMaxTorque", "LimitsEnabled" } },
+	{ "SpringConstraint", { "Stiffness", "Damping", "FreeLength" } },
+	{ "BodyVelocity", { "Velocity", "MaxForce" } },
+	{ "BodyGyro", { "MaxTorque", "CFrame" } },
+	{ "BodyPosition", { "Position", "MaxForce" } },
+	{ "Attachment", { "CFrame", "Visible" } },
+	{ "Light", { "Enabled", "Brightness", "Range", "Color" } },
+	{ "ParticleEmitter", { "Enabled", "Rate", "Texture", "Lifetime" } },
+	{ "Tool", { "Enabled", "CanBeDropped", "RequiresHandle", "ToolTip" } },
+	{ "BaseScript", { "Disabled", "RunContext" } },
+	{ "Camera", { "CFrame", "FieldOfView", "CameraType" } },
+	{ "Player", { "UserId", "DisplayName", "Team", "TeamColor" } },
+	{ "Team", { "TeamColor", "AutoAssignable" } },
+	{ "Decal", { "Texture", "Transparency", "Face" } },
+	{ "Texture", { "Texture", "Transparency", "Face" } },
+	{ "Seat", { "Disabled", "Occupant" } },
+	{ "VehicleSeat", { "MaxSpeed", "Torque", "TurnSpeed" } },
+	{ "Atmosphere", { "Density", "Color", "Haze" } },
+	{ "Sky", { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp" } },
+	{ "Lighting", { "ClockTime", "Brightness", "Ambient", "FogEnd", "GlobalShadows" } },
+	{ "StarterPlayer", { "CharacterWalkSpeed", "CharacterJumpPower", "CharacterJumpHeight", "CharacterMaxHealth", "CameraMaxZoomDistance", "CameraMinZoomDistance", "AutoJumpEnabled", "LoadCharacterAppearance" } },
+}
+
+local propCache = {}
+local attrStats, tagStats = {}, {}
+local function getProp(inst, prop) return inst[prop] end
+
+local function propsForInstance(inst, cls)
+	local cached = propCache[cls]
+	if cached then return cached end
+	local list, seen = {}, {}
+	for _, group in ipairs(PROP_GROUPS) do
+		local okIs, isA = pcall(inst.IsA, inst, group[1])
+		if okIs and isA then
+			for _, p in ipairs(group[2]) do
+				if not seen[p] and (DUMP_CONFIG.IncludeAssets or not ASSET_SET[p]) then
+					seen[p] = true
+					table.insert(list, p)
+				end
+			end
+		end
+	end
+	propCache[cls] = list
+	return list
+end
+
+local function describeInstance(inst, depth)
+	local okC, cls = pcall(function() return inst.ClassName end)
+	cls = okC and cls or "Instance"
+	local okN, nm = pcall(function() return inst.Name end)
+	nm = okN and tostring(nm) or "Unnamed"
+	nm = nm:gsub("[\r\n]", " ")
+
+	local parts = {}
+	for _, prop in ipairs(propsForInstance(inst, cls)) do
+		local okP, val = pcall(getProp, inst, prop)
+		if okP and val ~= nil then
+			if not (typeof(val) == "string" and val == "" and prop ~= "Text" and prop ~= "Value") then
+				table.insert(parts, prop .. "=" .. fmtVal(val))
+			end
+		end
+	end
+
+	local okAttr, attrs = pcall(function() return inst:GetAttributes() end)
+	if okAttr and type(attrs) == "table" then
+		for k, v in pairs(attrs) do
+			table.insert(parts, "@" .. tostring(k) .. "=" .. fmtVal(v))
+			local st = attrStats[k]
+			if st then
+				st.n += 1
+			else
+				attrStats[k] = { n = 1, ex = getPath(inst) .. " = " .. fmtVal(v) }
+			end
+		end
+	end
+
+	if CollectionService then
+		local okT, tags = pcall(function() return CollectionService:GetTags(inst) end)
+		if okT and type(tags) == "table" and #tags > 0 then
+			table.insert(parts, "#tags=" .. table.concat(tags, "|"))
+			for _, tg in ipairs(tags) do
+				local st = tagStats[tg]
+				if st then
+					st.n += 1
+				else
+					tagStats[tg] = { n = 1, ex = getPath(inst) }
+				end
+			end
+		end
+	end
+
+	local pad = string.rep("  ", depth)
+	if #parts > 0 then
+		return string.format("%s[%s] %s | %s", pad, cls, nm, table.concat(parts, ", "))
+	end
+	return string.format("%s[%s] %s", pad, cls, nm)
+end
+
+-- ==========================================
+-- ตัวเขียนไฟล์ทีละส่วน
+-- ==========================================
+local function createWriter(path)
+	local self = { path = path, buf = {}, size = 0, started = false, chunks = {}, bytes = 0 }
+	function self:flush(force)
+		if #self.buf == 0 then return true end
+		if not force and self.size < 400000 then return true end
+		local data = table.concat(self.buf, "\n") .. "\n"
+		self.buf, self.size = {}, 0
+		if hasAppendFile then
+			if not self.started then
+				local ok = pcall(writefile, self.path, data)
+				self.started = ok
+				return ok
+			end
+			return pcall(appendfile, self.path, data)
+		end
+		table.insert(self.chunks, data)
+		return true
+	end
+	function self:add(line)
+		table.insert(self.buf, line)
+		self.size += #line + 1
+		self.bytes += #line + 1
+		if self.size >= 400000 then self:flush(false) end
+	end
+	function self:finish()
+		self:flush(true)
+		if not hasAppendFile and hasWriteFile then
+			local ok, err = pcall(writefile, self.path, table.concat(self.chunks))
+			return ok, err
+		end
+		return true
+	end
+	return self
+end
+
+-- ==========================================
+-- ENVIRONMENT
+-- ==========================================
+local function safe(fn, default)
+	local ok, v = pcall(fn)
+	if ok and v ~= nil then return v end
+	return default
+end
+
+local function lookupGlobal(name)
+	local env = (getgenv and getgenv()) or _G
+	local cur = env
+	for seg in string.gmatch(name, "[^%.]+") do
+		if type(cur) ~= "table" then return nil end
+		cur = cur[seg]
+	end
+	return cur
+end
+
+local FN_CHECK = {
+	"decompile", "getscriptbytecode", "getscripthash", "getgc", "getconnections", "getcallingscript", "checkcaller",
+	"hookfunction", "hookmetamethod", "newcclosure", "getrawmetatable", "setreadonly", "getupvalues", "getconstants",
+	"getsenv", "getrenv", "getreg", "fireclickdetector", "fireproximityprompt", "firetouchinterest", "firesignal",
+	"getnilinstances", "getloadedmodules", "getinstances", "gethui", "isnetworkowner", "sethiddenproperty",
+	"gethiddenproperty", "setclipboard", "request", "http_request", "queue_on_teleport", "saveinstance", "Drawing",
+	"debug.getinfo", "debug.info", "debug.getupvalues", "debug.getconstants", "debug.setupvalue", "writefile",
+	"appendfile", "readfile", "listfiles", "loadstring",
+}
+
+local function buildEnvironment(add)
+	add("-- ==========================================")
+	add("-- SECTION: ENVIRONMENT")
+	add("-- ==========================================")
+	add("-- Executor: " .. tostring(safe(function() return identifyexecutor() end, "unknown")))
+	add("-- GameId: " .. tostring(game.GameId) .. " | PlaceId: " .. tostring(game.PlaceId) .. " | PlaceVersion: " .. tostring(safe(function() return game.PlaceVersion end, "?")))
+	add("-- JobId: " .. tostring(game.JobId) .. " | PrivateServerId: " .. tostring(safe(function() return game.PrivateServerId end, "")))
+	if GAME_INFO then
+		local creator = type(GAME_INFO.Creator) == "table" and (tostring(GAME_INFO.Creator.Name) .. " (" .. tostring(GAME_INFO.Creator.CreatorType) .. " " .. tostring(GAME_INFO.Creator.CreatorTargetId) .. ")") or "?"
+		add("-- Creator: " .. creator .. " | Created: " .. tostring(GAME_INFO.Created) .. " | Updated: " .. tostring(GAME_INFO.Updated))
+		add("-- Description: " .. escStr(tostring(GAME_INFO.Description or ""), 400))
+	end
+	add("-- Workspace.StreamingEnabled: " .. tostring(safe(function() return Workspace.StreamingEnabled end, "?"))
+		.. " | Gravity: " .. tostring(safe(function() return Workspace.Gravity end, "?"))
+		.. " | FallenPartsDestroyHeight: " .. tostring(safe(function() return Workspace.FallenPartsDestroyHeight end, "?")))
+	add("-- Streaming: MinRadius=" .. tostring(safe(function() return Workspace.StreamingMinRadius end, "?"))
+		.. " TargetRadius=" .. tostring(safe(function() return Workspace.StreamingTargetRadius end, "?"))
+		.. " Integrity=" .. tostring(safe(function() return tostring(Workspace.StreamingIntegrityMode) end, "?"))
+		.. " | PhysicsSteppingMethod=" .. tostring(safe(function() return tostring(Workspace.PhysicsSteppingMethod) end, "?")))
+	add("-- Players: CharacterAutoLoads=" .. tostring(safe(function() return Players.CharacterAutoLoads end, "?"))
+		.. " RespawnTime=" .. tostring(safe(function() return Players.RespawnTime end, "?"))
+		.. " MaxPlayers=" .. tostring(safe(function() return Players.MaxPlayers end, "?")))
+	add("-- StarterPlayer: WalkSpeed=" .. tostring(safe(function() return StarterPlayer.CharacterWalkSpeed end, "?"))
+		.. " JumpPower=" .. tostring(safe(function() return StarterPlayer.CharacterJumpPower end, "?"))
+		.. " JumpHeight=" .. tostring(safe(function() return StarterPlayer.CharacterJumpHeight end, "?"))
+		.. " MaxZoom=" .. tostring(safe(function() return StarterPlayer.CameraMaxZoomDistance end, "?")))
+	add("-- Platform: Touch=" .. tostring(UserInputService.TouchEnabled) .. " Keyboard=" .. tostring(UserInputService.KeyboardEnabled) .. " Gamepad=" .. tostring(UserInputService.GamepadEnabled))
+	local have, miss = {}, {}
+	for _, n in ipairs(FN_CHECK) do
+		if lookupGlobal(n) ~= nil then table.insert(have, n) else table.insert(miss, n) end
+	end
+	add("-- Executor functions AVAILABLE: " .. table.concat(have, " "))
+	add("-- Executor functions MISSING:   " .. table.concat(miss, " "))
+	if LocalPlayer then
+		add("-- LocalPlayer: " .. LocalPlayer.Name .. " (" .. tostring(LocalPlayer.UserId) .. ") Team=" .. tostring(LocalPlayer.Team))
+		local okA, attrs = pcall(function() return LocalPlayer:GetAttributes() end)
+		if okA then
+			for k, v in pairs(attrs) do add("--   attr " .. tostring(k) .. " = " .. fmtVal(v)) end
+		end
+		local ls = LocalPlayer:FindFirstChild("leaderstats")
+		if ls then
+			for _, c in ipairs(ls:GetChildren()) do
+				add("--   leaderstat " .. c.Name .. " = " .. tostring(safe(function() return c.Value end, "?")))
+			end
+		end
+		local ch = LocalPlayer.Character
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if hum then
+			add(string.format("--   character: WalkSpeed=%s JumpPower=%s JumpHeight=%s Health=%s/%s HipHeight=%s RigType=%s",
+				tostring(hum.WalkSpeed), tostring(hum.JumpPower), tostring(hum.JumpHeight), tostring(hum.Health), tostring(hum.MaxHealth), tostring(hum.HipHeight), tostring(hum.RigType)))
+		end
+	end
+	add("-- Players in server:")
+	for _, p in ipairs(Players:GetPlayers()) do
+		local ch = p.Character
+		add(string.format("--   %s (%d) team=%s char=%s", p.Name, p.UserId, tostring(p.Team), ch and getPath(ch) or "nil"))
+	end
+	local cam = Workspace.CurrentCamera
+	if cam then
+		add("-- Camera: " .. fmtVal(cam.CFrame) .. " FOV=" .. tostring(cam.FieldOfView) .. " Type=" .. tostring(cam.CameraType))
+	end
+	add("")
+end
+
+-- ==========================================
+-- โครงสร้าง (เขียนลงไฟล์ทีละบรรทัด)
+-- ==========================================
+local function dumpStructure(rootInst, maxDepth, writer, onProgress, skipInst, seenSet)
+	local total, hitLimit = 0, 0
+	local function scan(inst, depth)
+		if depth > maxDepth then
+			hitLimit += 1
+			return
+		end
+		total += 1
+		if seenSet then seenSet[inst] = true end
+		if total % 150 == 0 then
+			if onProgress then onProgress(string.format("%s (%d)", rootInst.Name, total)) end
+			task.wait(0.02)
+		end
+		writer:add(describeInstance(inst, depth))
+		local okCh, children = pcall(function() return inst:GetChildren() end)
+		if okCh and type(children) == "table" then
+			for _, child in ipairs(children) do
+				if child ~= skipInst then scan(child, depth + 1) end
+			end
+		end
+	end
+	scan(rootInst, 0)
+	if hitLimit > 0 then
+		writer:add(string.format("-- [Note] %s มีโหนดลึกเกิน maxDepth=%d จำนวน %d รายการ", rootInst.Name, maxDepth, hitLimit))
+	end
+	return total
+end
+
+-- เดินสแกนรอบตัวให้ StreamingEnabled โหลดชิ้นส่วนไกลๆ แล้วเก็บเฉพาะของใหม่
+local SWEEP_PRESETS = {
+	{ label = "Stream: OFF", r = 0, step = 0 },
+	{ label = "Stream: 1200", r = 1200, step = 400 },
+	{ label = "Stream: 2400", r = 2400, step = 600 },
+	{ label = "Stream: 4800", r = 4800, step = 800 },
+}
+
+local function runStreamSweep(preset, seen, writer, pushStatus, onProgress)
+	if not preset or preset.r == 0 then return end
+	if not safe(function() return Workspace.StreamingEnabled end, false) then
+		pushStatus("Stream sweep: แมพนี้ไม่ได้เปิด StreamingEnabled -- ข้าม", Color3.fromRGB(255, 215, 110))
+		return
+	end
+	local char = LocalPlayer and LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not hrp then
+		pushStatus("Stream sweep: ไม่พบตัวละคร -- ข้าม", Color3.fromRGB(255, 215, 110))
+		return
+	end
+	local origin = hrp.Position
+	local n = math.floor(preset.r / preset.step)
+	local total = (2 * n + 1) * (2 * n + 1)
+	writer:add("-- ==========================================")
+	writer:add(string.format("-- SECTION: WORKSPACE_STREAMED_EXTRA (r=%d step=%d points=%d) -- รูปแบบ: [Class] Name | props  <<พาธพาเรนต์>>", preset.r, preset.step, total))
+	writer:add("-- ==========================================")
+	pushStatus(string.format("Stream sweep: %d จุด (อาจใช้เวลาหลายนาที)", total), Color3.fromRGB(255, 215, 110))
+	local extra, idx = 0, 0
+	for gx = -n, n do
+		for gz = -n, n do
+			idx += 1
+			local pos = origin + Vector3.new(gx * preset.step, 0, gz * preset.step)
+			pcall(function() LocalPlayer:RequestStreamAroundAsync(pos, 1.5) end)
+			local scanned = 0
+			for _, d in ipairs(Workspace:GetDescendants()) do
+				scanned += 1
+				if scanned % 3000 == 0 then task.wait() end
+				if not seen[d] then
+					seen[d] = true
+					extra += 1
+					writer:add(describeInstance(d, 0) .. "  <<" .. getPath(d.Parent) .. ">>")
+				end
+			end
+			if onProgress then onProgress(string.format("SWEEP %d/%d (+%d)", idx, total, extra)) end
+		end
+	end
+	writer:add(string.format("-- END: WORKSPACE_STREAMED_EXTRA (%d new items)", extra))
+	writer:add("")
+	pushStatus(string.format("Stream sweep เสร็จ: เจอของใหม่ %d รายการ", extra), Color3.fromRGB(140, 210, 255))
+end
+
+-- ==========================================
+-- ซอร์สโค้ด (decompile)
+-- ==========================================
+local function decompileWithTimeout(inst, timeout)
+	local result, done = nil, false
+	local th = task.spawn(function()
+		local ok, res = pcall(decompile, inst)
+		result = (ok and type(res) == "string") and res or ("-- decompile failed: " .. tostring(res))
+		done = true
+	end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < timeout do task.wait() end
+	if not done then
+		pcall(task.cancel, th)
+		return "-- decompile timeout", false
+	end
+	return result, string.sub(result, 1, 20) ~= "-- decompile failed:"
+end
+
+local function lowerContainsAny(lower, list)
+	for _, e in ipairs(list) do
+		if string.find(lower, string.lower(e), 1, true) then return true end
+	end
+	return false
+end
+
+-- เจ้าของตัวละครที่สคริปต์นี้อยู่ข้างใน (nil ถ้าไม่ได้อยู่ในตัวละครผู้เล่น)
+local function characterOwner(inst)
+	local cur = inst.Parent
+	local guard = 0
+	while cur and cur ~= Workspace and cur ~= game and guard < 30 do
+		guard += 1
+		if cur:IsA("Model") then
+			local ok, p = pcall(function() return Players:GetPlayerFromCharacter(cur) end)
+			if ok and p then return p end
+		end
+		cur = cur.Parent
+	end
+	return nil
+end
+
+local function buildLoadedSet()
+	local set = nil
+	if hasLoadedModules then
+		local ok, t = pcall(getloadedmodules)
+		if ok and type(t) == "table" then
+			set = {}
+			for _, m in ipairs(t) do set[m] = true end
+		end
+	end
+	return set
+end
+
+local function selectScripts(mode, keywords)
+	local list, seen = {}, {}
+
+	local function consider(inst)
+		if seen[inst] then return end
+		seen[inst] = true
+		local okIs, isScript = pcall(inst.IsA, inst, "LuaSourceContainer")
+		if not (okIs and isScript) then return end
+		local path = getPath(inst)
+		local lower = string.lower(path)
+		if lowerContainsAny(lower, DUMP_CONFIG.ExcludeSourcePaths) then return end
+		if mode == "FILTER" then
+			local hit = false
+			for _, kw in ipairs(keywords) do
+				if string.find(lower, kw, 1, true) then
+					hit = true
+					break
+				end
+			end
+			if not hit then return end
+		elseif mode == "GAME" then
+			if lowerContainsAny(lower, DUMP_CONFIG.NoisePaths) then return end
+			local owner = characterOwner(inst)
+			if owner then
+				if owner ~= LocalPlayer or DUMP_CONFIG.DefaultCharScripts[inst.Name] then return end
+			end
+		end
+		table.insert(list, { inst = inst, path = path, class = inst.ClassName })
+	end
+
+	for _, d in ipairs(game:GetDescendants()) do consider(d) end
+	if hasNilInstances then
+		local ok, t = pcall(getnilinstances)
+		if ok and type(t) == "table" then
+			for _, i in ipairs(t) do consider(i) end
+		end
+	end
+	if hasLoadedModules then
+		local ok, t = pcall(getloadedmodules)
+		if ok and type(t) == "table" then
+			for _, i in ipairs(t) do consider(i) end
+		end
+	end
+	table.sort(list, function(a, b) return a.path < b.path end)
+	return list
+end
+
+-- ==========================================
+-- ค่าที่โมดูลคืนมา (Config / ค่าคงที่)
+-- ==========================================
+local function fnDesc(f)
+	if debug and debug.info then
+		local ok, name, line = pcall(debug.info, f, "nl")
+		if ok then
+			return string.format("function %s:%s", (name and name ~= "") and tostring(name) or "anon", tostring(line))
+		end
+	end
+	return "function"
+end
+
+local function serMod(v, depth, seen, st)
+	local t = typeof(v)
+	if t == "table" then
+		if seen[v] then return "<cycle>" end
+		if depth >= DUMP_CONFIG.ModuleMaxDepth then return "{...}" end
+		st.lines -= 1
+		if st.lines <= 0 then return "{...budget...}" end
+		seen[v] = true
+		local keys = {}
+		for k in pairs(v) do
+			table.insert(keys, k)
+			if #keys >= DUMP_CONFIG.ModuleMaxKeys then break end
+		end
+		table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+		if #keys == 0 then
+			seen[v] = nil
+			return "{}"
+		end
+		local pad = string.rep("  ", depth + 1)
+		local out = {}
+		for _, k in ipairs(keys) do
+			local ks
+			if type(k) == "string" and string.match(k, "^[%a_][%w_]*$") then
+				ks = k
+			elseif type(k) == "string" then
+				ks = '["' .. escStr(k, 80) .. '"]'
+			else
+				ks = "[" .. fmtVal(k) .. "]"
+			end
+			local okV, val = pcall(function() return v[k] end)
+			table.insert(out, pad .. ks .. " = " .. (okV and serMod(val, depth + 1, seen, st) or "<error>"))
+		end
+		seen[v] = nil
+		return "{\n" .. table.concat(out, ",\n") .. "\n" .. string.rep("  ", depth) .. "}"
+	elseif t == "function" then
+		return "<" .. fnDesc(v) .. ">"
+	elseif t == "string" then
+		return '"' .. escStr(v, 160) .. '"'
+	elseif t == "number" or t == "boolean" or t == "nil" then
+		return tostring(v)
+	end
+	return fmtVal(v)
+end
+
+local function requireWithTimeout(inst, timeout)
+	local result, done, okReq = nil, false, false
+	local th = task.spawn(function()
+		okReq, result = pcall(require, inst)
+		done = true
+	end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < timeout do task.wait() end
+	if not done then
+		pcall(task.cancel, th)
+		return false, "timeout"
+	end
+	return okReq, result
+end
+
+-- ==========================================
+-- ฟังก์ชันที่ผูกกับ remote (getconnections)
+-- ==========================================
+local function connInfo(c)
+	local f = nil
+	local okf = pcall(function() f = c.Function end)
+	if not okf or type(f) ~= "function" then return "<ไม่มี Function (c-closure/ถูกซ่อน)>" end
+	local scriptPath = "?"
+	local oks, sc = pcall(function() return getfenv(f).script end)
+	if oks and typeof(sc) == "Instance" then scriptPath = getPath(sc) end
+	return scriptPath .. " :: " .. fnDesc(f)
+end
+
+local function dumpRemoteConnections(add, pushStatus)
+	add("-- ==========================================")
+	add("-- REMOTE CONNECTIONS (OnClientEvent / Bindable.Event -> ฟังก์ชันที่รับ)")
+	add("-- ==========================================")
+	if not hasGetConnections then
+		add("-- executor ไม่มี getconnections -- ข้าม")
+		add("")
+		return
+	end
+	local n, withConn = 0, 0
+	for _, d in ipairs(game:GetDescendants()) do
+		local cls = d.ClassName
+		local sig
+		if cls == "RemoteEvent" or cls == "UnreliableRemoteEvent" then
+			sig = "OnClientEvent"
+		elseif cls == "BindableEvent" then
+			sig = "Event"
+		end
+		if sig then
+			local p = getPath(d)
+			if not string.find(p, "RobloxReplicatedStorage", 1, true) and not string.find(p, "CoreGui", 1, true) then
+				n += 1
+				if n > 600 then break end
+				local okC, conns = pcall(function() return getconnections(d[sig]) end)
+				if okC and type(conns) == "table" and #conns > 0 then
+					withConn += 1
+					add(string.format("-- [%s] %s  (%d connection)", cls, p, #conns))
+					for i, c in ipairs(conns) do
+						if i > 6 then
+							add("--     ... และอื่นๆ")
+							break
+						end
+						add("--     -> " .. connInfo(c))
+					end
+				end
+				if n % 100 == 0 then task.wait() end
+			end
+		end
+	end
+	add(string.format("-- (ตรวจ %d remote/bindable, มีตัวรับ %d)", n, withConn))
+	add("")
+	pushStatus(string.format("Remote map: มีตัวรับ %d / %d", withConn, n), Color3.fromRGB(190, 165, 255))
+end
+
+-- ==========================================
+-- SPY LOG
+-- ==========================================
+local Spy = {
+	on = false, count = 0, startedAt = 0, writer = nil, hooked = {}, rate = {},
+	hookInstalled = false, descConn = nil, outStats = {}, inStats = {}, plrConn = false, attrCount = {},
+}
+
+local function spyAdd(kind, text)
+	if not Spy.on or not Spy.writer then return end
+	Spy.count += 1
+	Spy.writer:add(string.format("[%.3f] %s %s", os.clock() - Spy.startedAt, kind, text))
+end
+
+local function spyRateOk(key, interval)
+	local now = os.clock()
+	local last = Spy.rate[key]
+	if last and now - last < interval then return false end
+	Spy.rate[key] = now
+	return true
+end
+
+local function bufferToString(b)
+	local ok, res = pcall(function()
+		local len = buffer.len(b)
+		local bytes, chars = {}, {}
+		for i = 0, math.min(len, 64) - 1 do
+			local byte = buffer.readu8(b, i)
+			table.insert(bytes, byte)
+			table.insert(chars, (byte >= 32 and byte < 127) and string.char(byte) or ".")
+		end
+		return string.format("buffer(len=%d)[%s] \"%s\"", len, table.concat(bytes, ","), table.concat(chars))
+	end)
+	return ok and res or "<buffer>"
+end
+
+local function serialize(v, depth)
+	depth = depth or 0
+	local t = typeof(v)
+	if t == "buffer" then
+		return bufferToString(v)
+	elseif t == "table" then
+		if depth >= 3 then return "{...}" end
+		local parts, n = {}, 0
+		for k, val in pairs(v) do
+			n += 1
+			if n > 20 then
+				table.insert(parts, "...")
+				break
+			end
+			table.insert(parts, "[" .. serialize(k, depth + 1) .. "]=" .. serialize(val, depth + 1))
+		end
+		return "{" .. table.concat(parts, ", ") .. "}"
+	elseif t == "nil" then
+		return "nil"
+	end
+	return fmtVal(v)
+end
+
+local function countBump(tbl, key)
+	local st = tbl[key]
+	if not st then
+		st = { n = 0, callers = {} }
+		tbl[key] = st
+	end
+	st.n += 1
+	return st
+end
+
+local function logOut(self, method, args)
+	local path = getPath(self)
+	local st = countBump(Spy.outStats, path)
+	local caller = ""
+	if hasCallingScript then
+		local okS, sc = pcall(getcallingscript)
+		if okS and typeof(sc) == "Instance" then caller = getPath(sc) end
+	end
+	if caller ~= "" then st.callers[caller] = (st.callers[caller] or 0) + 1 end
+	if st.n <= 25 or st.n % 25 == 0 then
+		local parts = {}
+		for i = 1, args.n do table.insert(parts, serialize(args[i])) end
+		spyAdd("OUT", string.format("%s:%s(%s) caller=%s%s", path, method, table.concat(parts, ", "),
+			caller ~= "" and caller or "?", st.n > 25 and (" #" .. tostring(st.n)) or ""))
+	end
+end
+
+local function installNamecallHook()
+	if Spy.hookInstalled then return true end
+	if not hasHookMeta then return false end
+	local old
+	local inHook = false
+	local function handler(self, ...)
+		local method = getnamecallmethod()
+		if Spy.on and not inHook and (method == "FireServer" or method == "InvokeServer") then
+			local mine = false
+			if type(checkcaller) == "function" then
+				local okc, r = pcall(checkcaller)
+				mine = okc and r or false
+			end
+			if not mine then
+				inHook = true
+				local args = table.pack(...)
+				pcall(logOut, self, method, args)
+				inHook = false
+			end
+		end
+		return old(self, ...)
+	end
+	local wrapped = (type(newcclosure) == "function") and newcclosure(handler) or handler
+	local ok, res = pcall(function() return hookmetamethod(game, "__namecall", wrapped) end)
+	if ok and res then
+		old = res
+		Spy.hookInstalled = true
+		return true
+	end
+	return false
+end
+
+local function hookSpyInstance(inst)
+	if Spy.hooked[inst] then return end
+	local cls = inst.ClassName
+	if cls == "RemoteEvent" or cls == "UnreliableRemoteEvent" then
+		Spy.hooked[inst] = true
+		inst.OnClientEvent:Connect(function(...)
+			if not Spy.on then return end
+			local path = getPath(inst)
+			local st = countBump(Spy.inStats, path)
+			if not spyRateOk(inst, 0.05) then return end
+			if st.n <= 40 or st.n % 25 == 0 then
+				local args = table.pack(...)
+				local parts = {}
+				for i = 1, args.n do table.insert(parts, serialize(args[i])) end
+				spyAdd("IN ", string.format("%s(%s)%s", path, table.concat(parts, ", "), st.n > 40 and (" #" .. tostring(st.n)) or ""))
+			end
+		end)
+	elseif cls == "Animator" then
+		Spy.hooked[inst] = true
+		inst.AnimationPlayed:Connect(function(track)
+			if not Spy.on then return end
+			local anim = track.Animation
+			local owner = inst.Parent and inst.Parent.Parent or inst
+			spyAdd("ANIM", string.format("%s id=%s name=%s prio=%s len=%.2f speed=%.2f looped=%s",
+				getPath(owner), anim and tostring(anim.AnimationId) or "?", tostring(track.Name),
+				tostring(track.Priority), track.Length, track.Speed, tostring(track.Looped)))
+		end)
+	elseif cls == "Sound" then
+		Spy.hooked[inst] = true
+		local function logSound()
+			if not Spy.on or not spyRateOk(inst, 0.15) then return end
+			spyAdd("SOUND", string.format("id=%s vol=%.2f path=%s", tostring(inst.SoundId), inst.Volume, getPath(inst)))
+		end
+		inst.Played:Connect(logSound)
+		inst:GetPropertyChangedSignal("Playing"):Connect(function()
+			if inst.Playing then logSound() end
+		end)
+	elseif cls == "ProximityPrompt" then
+		Spy.hooked[inst] = true
+		inst.Triggered:Connect(function(plr)
+			if not Spy.on then return end
+			spyAdd("PROMPT", string.format("%s action=%q object=%q by=%s", getPath(inst), tostring(inst.ActionText), tostring(inst.ObjectText), tostring(plr)))
+		end)
+	elseif cls == "ClickDetector" then
+		Spy.hooked[inst] = true
+		inst.MouseClick:Connect(function(plr)
+			if not Spy.on then return end
+			spyAdd("CLICK", string.format("%s by=%s", getPath(inst), tostring(plr)))
+		end)
+	elseif cls == "BindableEvent" then
+		Spy.hooked[inst] = true
+		inst.Event:Connect(function(...)
+			if not Spy.on then return end
+			local path = getPath(inst)
+			local st = countBump(Spy.inStats, "[Bindable] " .. path)
+			if not spyRateOk(inst, 0.1) then return end
+			if st.n <= 25 or st.n % 25 == 0 then
+				local args = table.pack(...)
+				local parts = {}
+				for i = 1, args.n do table.insert(parts, serialize(args[i])) end
+				spyAdd("BIND", string.format("%s(%s)%s", path, table.concat(parts, ", "), st.n > 25 and (" #" .. tostring(st.n)) or ""))
+			end
+		end)
+	elseif cls == "Tool" then
+		Spy.hooked[inst] = true
+		inst.Activated:Connect(function()
+			if Spy.on then spyAdd("TOOL", "Activated " .. getPath(inst)) end
+		end)
+		inst.Equipped:Connect(function()
+			if Spy.on then spyAdd("TOOL", "Equipped " .. getPath(inst)) end
+		end)
+	elseif cls == "Humanoid" then
+		local model = inst.Parent
+		if model and not Spy.hooked[model] then
+			Spy.hooked[model] = true
+			model.AttributeChanged:Connect(function(name)
+				if not Spy.on then return end
+				local st = countBump(Spy.attrCount, tostring(model) .. "@" .. name)
+				if st.n <= 6 or st.n % 25 == 0 then
+					spyAdd("ATTR", string.format("%s.@%s = %s%s", getPath(model), name, serialize(model:GetAttribute(name)), st.n > 6 and (" #" .. tostring(st.n)) or ""))
+				end
+			end)
+		end
+		if LocalPlayer and model == LocalPlayer.Character then
+			inst.StateChanged:Connect(function(old, new)
+				if Spy.on then spyAdd("STATE", tostring(old) .. " -> " .. tostring(new)) end
+			end)
+		end
+	elseif cls == "Model" or cls == "Folder" then
+		-- โมเดล/โฟลเดอร์ใกล้ราก Workspace ที่มี Attribute (เช่น เตียง/เครื่องปั่นไฟ/ตัวละคร NPC)
+		local par = inst.Parent
+		if par and (par == Workspace or par.Parent == Workspace) then
+			local okA, attrs = pcall(function() return inst:GetAttributes() end)
+			if okA and next(attrs) ~= nil then
+				Spy.hooked[inst] = true
+				inst.AttributeChanged:Connect(function(name)
+					if not Spy.on then return end
+					local st = countBump(Spy.attrCount, tostring(inst) .. "@" .. name)
+					if st.n <= 4 or st.n % 50 == 0 then
+						spyAdd("ATTR", string.format("%s.@%s = %s%s", getPath(inst), name, serialize(inst:GetAttribute(name)), st.n > 4 and (" #" .. tostring(st.n)) or ""))
+					end
+				end)
+			end
+		end
+	end
+end
+
+local function spyStart(pushStatus, getTitle)
+	if Spy.on then return end
+	local title = getTitle()
+	if hasWriteFile then ensureDir(ROOT_FOLDER) end
+	local prefix = hasFolder and (ROOT_FOLDER .. "/") or ""
+	local path = string.format("%s%s_%s_Spy_%s.lua", prefix, cleanFileName(title), tostring(game.PlaceId), os.date("%H%M%S"))
+	Spy.writer = createWriter(path)
+	Spy.writer:add("-- Spy log | " .. title .. " | PlaceId " .. tostring(game.PlaceId) .. " | " .. os.date("%Y-%m-%d %H:%M:%S"))
+	Spy.writer:add("-- OUT=Remote ขาออก(+caller สคริปต์ที่ยิง)  IN=Remote ขาเข้า  ANIM=อนิเมชั่น  SOUND=เสียง  ATTR=Attribute เปลี่ยน  PROMPT/CLICK=กดปุ่มในโลก  BIND=Bindable  TOOL=เครื่องมือ  STATE=สถานะ Humanoid")
+	Spy.writer:add("-- หมายเหตุ: remote ที่ถูกเรียกถี่ๆ จะ log แค่ 25 ครั้งแรก แล้วทุก 25 ครั้ง (ดูยอดรวมท้ายไฟล์)")
+	Spy.count, Spy.startedAt, Spy.rate = 0, os.clock(), {}
+	Spy.outStats, Spy.inStats, Spy.attrCount = {}, {}, {}
+	Spy.on = true
+
+	local hookOk = installNamecallHook()
+	if hookOk then
+		pushStatus("SPY: ดัก Remote ขาออก (FireServer/InvokeServer) เปิดแล้ว" .. (hasCallingScript and " (+caller)" or ""), Color3.fromRGB(120, 225, 150))
+	else
+		pushStatus("SPY: Executor ไม่รองรับ hookmetamethod -- ได้เฉพาะ Remote ขาเข้า/อนิเมชั่น/เสียง/Attribute", Color3.fromRGB(255, 215, 110))
+	end
+
+	task.spawn(function()
+		local n = 0
+		for _, d in ipairs(game:GetDescendants()) do
+			pcall(hookSpyInstance, d)
+			n += 1
+			if n % 400 == 0 then task.wait() end
+		end
+	end)
+	if not Spy.descConn then
+		Spy.descConn = game.DescendantAdded:Connect(function(d)
+			if Spy.on then pcall(hookSpyInstance, d) end
+		end)
+	end
+	if LocalPlayer and not Spy.plrConn then
+		Spy.plrConn = true
+		LocalPlayer.AttributeChanged:Connect(function(name)
+			if Spy.on then
+				spyAdd("ATTR", string.format("LocalPlayer.@%s = %s", name, serialize(LocalPlayer:GetAttribute(name))))
+			end
+		end)
+	end
+
+	task.spawn(function()
+		while Spy.on do
+			task.wait(10)
+			if Spy.on and Spy.writer and hasAppendFile then Spy.writer:flush(true) end
+		end
+	end)
+	return path
+end
+
+local function writeStatsSummary(w)
+	w:add("")
+	w:add("-- ==========================================")
+	w:add("-- SUMMARY (ยอดรวมต่อ remote)")
+	w:add("-- ==========================================")
+	local function dumpStats(title, tbl)
+		local arr = {}
+		for k, st in pairs(tbl) do table.insert(arr, { k = k, st = st }) end
+		table.sort(arr, function(a, b) return a.st.n > b.st.n end)
+		w:add("-- " .. title .. " (" .. tostring(#arr) .. ")")
+		for _, e in ipairs(arr) do
+			local cs = {}
+			for c, n in pairs(e.st.callers) do table.insert(cs, c .. " x" .. tostring(n)) end
+			w:add(string.format("--   x%d  %s%s", e.st.n, e.k, #cs > 0 and ("   callers: " .. table.concat(cs, " | ")) or ""))
+		end
+	end
+	dumpStats("OUT", Spy.outStats)
+	dumpStats("IN", Spy.inStats)
+end
+
+local function spyStop()
+	if not Spy.on then return nil end
+	local w = Spy.writer
+	local count = Spy.count
+	if w then pcall(writeStatsSummary, w) end
+	Spy.on = false
+	local ok, err = true, nil
+	if w then ok, err = w:finish() end
+	return w and w.path, count, ok, err
+end
+
+-- ==========================================
+-- UI
+-- ==========================================
+local function makeDraggable(frame, handle)
+	local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			dragging = true
+			dragStart = input.Position
+			startPos = frame.Position
+			dragInput = input
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+	handle.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement then
+			dragInput = input
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and input == dragInput and dragStart and startPos then
+			local delta = input.Position - dragStart
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end)
+end
+
+local function addCorner(inst, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r)
+	c.Parent = inst
+end
+
+local function buildMobileUI()
+	local parent = getUiParent()
+	local old = parent:FindFirstChild("MobileGameDumperUI")
+	if old then pcall(function() old:Destroy() end) end
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "MobileGameDumperUI"
+	screenGui.ResetOnSpawn = false
+	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	screenGui.Parent = parent
+
+	local duck = Instance.new("TextButton")
+	duck.Size = UDim2.new(0, 40, 0, 40)
+	duck.Position = UDim2.new(0, 10, 0, 10)
+	duck.BackgroundColor3 = Color3.fromRGB(25, 27, 35)
+	duck.Text = "\u{1F986}"
+	duck.TextScaled = true
+	duck.ZIndex = 10
+	duck.Parent = screenGui
+	addCorner(duck, 20)
+
+	local viewH = 700
+	local cam = Workspace.CurrentCamera
+	if cam then viewH = cam.ViewportSize.Y end
+	local panelH = math.clamp(viewH - 30, 300, 560)
+
+	local panel = Instance.new("Frame")
+	panel.Size = UDim2.new(0, 340, 0, panelH)
+	panel.Position = UDim2.new(0.5, -170, 0.5, -panelH / 2)
+	panel.BackgroundColor3 = Color3.fromRGB(20, 22, 28)
+	panel.BorderSizePixel = 0
+	panel.Parent = screenGui
+	addCorner(panel, 12)
+	duck.MouseButton1Click:Connect(function() panel.Visible = not panel.Visible end)
+
+	local header = Instance.new("Frame")
+	header.Size = UDim2.new(1, 0, 0, 38)
+	header.BackgroundColor3 = Color3.fromRGB(28, 31, 40)
+	header.BorderSizePixel = 0
+	header.Parent = panel
+	addCorner(header, 12)
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.Size = UDim2.new(1, -16, 1, 0)
+	titleLbl.Position = UDim2.new(0, 12, 0, 0)
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Text = "Game Dumper v5 (Deep+)"
+	titleLbl.TextColor3 = Color3.fromRGB(240, 245, 250)
+	titleLbl.TextSize = 15
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.Parent = header
+	makeDraggable(panel, header)
+
+	-- ตัวเลื่อนทั้งหน้า (ควบคุม + สถานะ) เผื่อจอมือถือเตี้ย
+	local body = Instance.new("ScrollingFrame")
+	body.Size = UDim2.new(1, -12, 1, -46)
+	body.Position = UDim2.new(0, 6, 0, 42)
+	body.BackgroundTransparency = 1
+	body.BorderSizePixel = 0
+	body.ScrollBarThickness = 3
+	body.CanvasSize = UDim2.new(0, 0, 0, 0)
+	body.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	body.Parent = panel
+	local cl = Instance.new("UIListLayout")
+	cl.Padding = UDim.new(0, 6)
+	cl.SortOrder = Enum.SortOrder.LayoutOrder
+	cl.Parent = body
+	local bodyPad = Instance.new("UIPadding")
+	bodyPad.PaddingLeft = UDim.new(0, 4)
+	bodyPad.PaddingRight = UDim.new(0, 6)
+	bodyPad.Parent = body
+
+	local order = 0
+	local function nextOrder() order += 1 return order end
+
+	local function makeRow()
+		local row = Instance.new("Frame")
+		row.Size = UDim2.new(1, 0, 0, 32)
+		row.BackgroundTransparency = 1
+		row.LayoutOrder = nextOrder()
+		row.Parent = body
+		return row
+	end
+	local function makeHalfButton(row, left, text)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(0.49, 0, 1, 0)
+		b.Position = UDim2.new(left and 0 or 0.51, 0, 0, 0)
+		b.BackgroundColor3 = Color3.fromRGB(36, 41, 54)
+		b.Text = text
+		b.TextColor3 = Color3.fromRGB(220, 230, 245)
+		b.TextSize = 12
+		b.Font = Enum.Font.GothamSemibold
+		b.Parent = row
+		addCorner(b, 7)
+		return b
+	end
+
+	local GREEN = Color3.fromRGB(130, 225, 170)
+	local AMBER = Color3.fromRGB(245, 200, 120)
+
+	-- แถว 1: Depth | CFrame
+	local row1 = makeRow()
+	local depthBtn = makeHalfButton(row1, true, "Depth: Normal (+0)")
+	local cfBtn = makeHalfButton(row1, false, "CFrame: FULL (12)")
+	cfBtn.TextColor3 = GREEN
+
+	-- แถว 2: Assets | Source
+	local row2 = makeRow()
+	local assetBtn = makeHalfButton(row2, true, "Assets: ON")
+	assetBtn.TextColor3 = GREEN
+	local scriptBtn = makeHalfButton(row2, false, "Source: LIST ONLY")
+
+	local filterBox = Instance.new("TextBox")
+	filterBox.Size = UDim2.new(1, 0, 0, 32)
+	filterBox.LayoutOrder = nextOrder()
+	filterBox.BackgroundColor3 = Color3.fromRGB(30, 34, 44)
+	filterBox.Text = "Minigame,Network,Ability,Generator,Binder"
+	filterBox.PlaceholderText = "คำกรองสคริปต์ (คั่นด้วย ,) ใช้ตอน Source: FILTER"
+	filterBox.TextColor3 = Color3.fromRGB(235, 240, 250)
+	filterBox.PlaceholderColor3 = Color3.fromRGB(130, 138, 155)
+	filterBox.TextSize = 12
+	filterBox.Font = Enum.Font.Code
+	filterBox.ClearTextOnFocus = false
+	filterBox.Parent = body
+	addCorner(filterBox, 7)
+
+	-- แถว 3: Modules | Stream
+	local row3 = makeRow()
+	local modBtn = makeHalfButton(row3, true, "Modules: ON")
+	modBtn.TextColor3 = GREEN
+	local sweepBtn = makeHalfButton(row3, false, "Stream: OFF")
+
+	local dumpBtn = Instance.new("TextButton")
+	dumpBtn.Size = UDim2.new(1, 0, 0, 42)
+	dumpBtn.LayoutOrder = nextOrder()
+	dumpBtn.BackgroundColor3 = Color3.fromRGB(0, 155, 255)
+	dumpBtn.Text = "DUMPER"
+	dumpBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	dumpBtn.TextSize = 15
+	dumpBtn.Font = Enum.Font.GothamBold
+	dumpBtn.Parent = body
+	addCorner(dumpBtn, 8)
+
+	local spyBtn = Instance.new("TextButton")
+	spyBtn.Size = UDim2.new(1, 0, 0, 42)
+	spyBtn.LayoutOrder = nextOrder()
+	spyBtn.BackgroundColor3 = Color3.fromRGB(150, 70, 200)
+	spyBtn.Text = "SPY LOG: OFF (กดเพื่อเริ่มจับ Remote/อนิเมชั่น/เสียง)"
+	spyBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	spyBtn.TextSize = 12
+	spyBtn.TextWrapped = true
+	spyBtn.Font = Enum.Font.GothamBold
+	spyBtn.Parent = body
+	addCorner(spyBtn, 8)
+
+	local hint = Instance.new("TextLabel")
+	hint.Size = UDim2.new(1, 0, 0, 56)
+	hint.LayoutOrder = nextOrder()
+	hint.BackgroundTransparency = 1
+	hint.Text = "Source: GAME = เฉพาะสคริปต์ของเกม (แนะนำ) | FILTER = ตามคำในช่อง | ALL = ทุกสคริปต์ (นาน)\nModules = เขียนค่า Config ที่โมดูลคืนมา | Stream = แมพที่โหลดเป็นช่วงๆ ให้เดินสแกนรอบตัว (อยู่นิ่งๆ ระหว่างสแกน)"
+	hint.TextColor3 = Color3.fromRGB(130, 138, 155)
+	hint.TextSize = 10
+	hint.TextWrapped = true
+	hint.Font = Enum.Font.Gotham
+	hint.TextXAlignment = Enum.TextXAlignment.Left
+	hint.TextYAlignment = Enum.TextYAlignment.Top
+	hint.Parent = body
+
+	local statusFrame = Instance.new("Frame")
+	statusFrame.Size = UDim2.new(1, 0, 0, 190)
+	statusFrame.LayoutOrder = nextOrder()
+	statusFrame.BackgroundColor3 = Color3.fromRGB(13, 15, 20)
+	statusFrame.BorderSizePixel = 0
+	statusFrame.Parent = body
+	addCorner(statusFrame, 8)
+
+	local statusScroll = Instance.new("ScrollingFrame")
+	statusScroll.Size = UDim2.new(1, -6, 1, -6)
+	statusScroll.Position = UDim2.new(0, 3, 0, 3)
+	statusScroll.BackgroundTransparency = 1
+	statusScroll.BorderSizePixel = 0
+	statusScroll.ScrollBarThickness = 4
+	statusScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	statusScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	statusScroll.Parent = statusFrame
+	local layout = Instance.new("UIListLayout")
+	layout.Padding = UDim.new(0, 4)
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Parent = statusScroll
+
+	local logSeq = 0
+	local function pushStatus(msg, col)
+		logSeq += 1
+		local lbl = Instance.new("TextLabel")
+		lbl.LayoutOrder = logSeq
+		lbl.Size = UDim2.new(1, -10, 0, 0)
+		lbl.AutomaticSize = Enum.AutomaticSize.Y
+		lbl.BackgroundTransparency = 1
+		lbl.Text = "• " .. tostring(msg)
+		lbl.TextColor3 = col or Color3.fromRGB(215, 222, 232)
+		lbl.TextSize = 11
+		lbl.Font = Enum.Font.Code
+		lbl.TextWrapped = true
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.Parent = statusScroll
+		statusScroll.CanvasPosition = Vector2.new(0, 1e6)
+	end
+
+	-- ตัวเลือก
+	local depthBoost = 0
+	local depthPresets = {
+		{ label = "Depth: Normal (+0)", boost = 0 },
+		{ label = "Depth: Deep (+6)", boost = 6 },
+		{ label = "Depth: Ultra (+15)", boost = 15 },
+		{ label = "Depth: MAX (+40)", boost = 40 },
+	}
+	local presetIdx = 1
+	depthBtn.MouseButton1Click:Connect(function()
+		presetIdx = (presetIdx % #depthPresets) + 1
+		depthBoost = depthPresets[presetIdx].boost
+		depthBtn.Text = depthPresets[presetIdx].label
+	end)
+	cfBtn.MouseButton1Click:Connect(function()
+		DUMP_CONFIG.FullCFrame = not DUMP_CONFIG.FullCFrame
+		cfBtn.Text = DUMP_CONFIG.FullCFrame and "CFrame: FULL (12)" or "CFrame: POS ONLY"
+		cfBtn.TextColor3 = DUMP_CONFIG.FullCFrame and GREEN or AMBER
+	end)
+	assetBtn.MouseButton1Click:Connect(function()
+		DUMP_CONFIG.IncludeAssets = not DUMP_CONFIG.IncludeAssets
+		propCache = {}
+		assetBtn.Text = DUMP_CONFIG.IncludeAssets and "Assets: ON" or "Assets: OFF"
+		assetBtn.TextColor3 = DUMP_CONFIG.IncludeAssets and GREEN or AMBER
+	end)
+	local scriptModes = {
+		{ label = "Source: LIST ONLY", key = "LIST" },
+		{ label = "Source: GAME", key = "GAME" },
+		{ label = "Source: FILTER", key = "FILTER" },
+		{ label = "Source: ALL", key = "ALL" },
+	}
+	local scriptIdx = 1
+	scriptBtn.MouseButton1Click:Connect(function()
+		scriptIdx = (scriptIdx % #scriptModes) + 1
+		scriptBtn.Text = scriptModes[scriptIdx].label
+		if scriptModes[scriptIdx].key ~= "LIST" and not hasDecompile then
+			pushStatus("Executor นี้ไม่มี decompile -- ดึงซอร์สไม่ได้", Color3.fromRGB(255, 95, 95))
+		end
+	end)
+	local modulesOn = true
+	modBtn.MouseButton1Click:Connect(function()
+		modulesOn = not modulesOn
+		modBtn.Text = modulesOn and "Modules: ON" or "Modules: OFF"
+		modBtn.TextColor3 = modulesOn and GREEN or AMBER
+	end)
+	local sweepIdx = 1
+	sweepBtn.MouseButton1Click:Connect(function()
+		sweepIdx = (sweepIdx % #SWEEP_PRESETS) + 1
+		sweepBtn.Text = SWEEP_PRESETS[sweepIdx].label
+		sweepBtn.TextColor3 = sweepIdx == 1 and Color3.fromRGB(220, 230, 245) or AMBER
+	end)
+
+	-- SPY
+	spyBtn.MouseButton1Click:Connect(function()
+		if not Spy.on then
+			if not hasWriteFile then
+				pushStatus("ไม่มี writefile -- บันทึก log ไม่ได้", Color3.fromRGB(255, 95, 95))
+				return
+			end
+			local path = spyStart(pushStatus, getGameTitle)
+			spyBtn.BackgroundColor3 = Color3.fromRGB(200, 60, 60)
+			pushStatus("SPY เริ่มแล้ว -> " .. tostring(path), Color3.fromRGB(190, 165, 255))
+			task.spawn(function()
+				while Spy.on do
+					spyBtn.Text = string.format("SPY LOG: ON (%d บรรทัด) กดเพื่อหยุด+บันทึก", Spy.count)
+					task.wait(1)
+				end
+			end)
+		else
+			local path, count, ok, err = spyStop()
+			spyBtn.BackgroundColor3 = Color3.fromRGB(150, 70, 200)
+			spyBtn.Text = "SPY LOG: OFF (กดเพื่อเริ่มจับ Remote/อนิเมชั่น/เสียง)"
+			if ok then
+				pushStatus(string.format("SPY หยุด บันทึก %d บรรทัด: %s", count or 0, tostring(path)), Color3.fromRGB(100, 255, 140))
+			else
+				pushStatus("SPY บันทึกไฟล์ไม่สำเร็จ: " .. tostring(err), Color3.fromRGB(255, 95, 95))
+			end
+		end
+	end)
+
+	-- DUMPER
+	local busy = false
+	dumpBtn.MouseButton1Click:Connect(function()
+		if busy then return end
+		busy = true
+		dumpBtn.Text = "DUMPING..."
+		dumpBtn.BackgroundColor3 = Color3.fromRGB(80, 86, 102)
+		for _, c in ipairs(statusScroll:GetChildren()) do
+			if c:IsA("TextLabel") then c:Destroy() end
+		end
+		logSeq = 0
+
+		local function finish()
+			dumpBtn.Text = "DUMPER"
+			dumpBtn.BackgroundColor3 = Color3.fromRGB(0, 155, 255)
+			busy = false
+		end
+
+		task.spawn(function()
+			local okRun, errRun = pcall(function()
+				if not hasWriteFile then
+					pushStatus("Executor ไม่มี writefile -- บันทึกไฟล์ไม่ได้", Color3.fromRGB(255, 95, 95))
+					return
+				end
+				if not ensureDir(ROOT_FOLDER) then
+					pushStatus("สร้างโฟลเดอร์ Game Dumps ไม่สำเร็จ", Color3.fromRGB(255, 95, 95))
+					return
+				end
+
+				attrStats, tagStats = {}, {}
+				local gameName = getGameTitle()
+				local prefix = hasFolder and (ROOT_FOLDER .. "/") or ""
+				local baseName = string.format("%s%s_%s", prefix, cleanFileName(gameName), tostring(game.PlaceId))
+				local writer = createWriter(baseName .. ".lua")
+				local add = function(l) writer:add(l) end
+
+				add("-- Game Structure Dump v5 (.lua)")
+				add("-- Name: " .. gameName)
+				add("-- PlaceId: " .. tostring(game.PlaceId))
+				add("-- FullCFrame: " .. tostring(DUMP_CONFIG.FullCFrame) .. " | DepthBoost: +" .. tostring(depthBoost) .. " | Assets: " .. tostring(DUMP_CONFIG.IncludeAssets))
+				add("-- Time: " .. os.date("%Y-%m-%d %H:%M:%S"))
+				add("")
+				pushStatus("เริ่มบันทึก: " .. gameName, Color3.fromRGB(120, 225, 150))
+
+				buildEnvironment(add)
+				pushStatus("บันทึก ENVIRONMENT แล้ว", Color3.fromRGB(140, 210, 255))
+
+				local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+				local D = DUMP_CONFIG.Depth
+				local targets = {
+					{ label = "Workspace", inst = Workspace, depth = D.Workspace, seen = {} },
+					{ label = "ReplicatedStorage", inst = ReplicatedStorage, depth = D.ReplicatedStorage },
+					{ label = "ReplicatedFirst", inst = ReplicatedFirst, depth = D.ReplicatedFirst },
+					{ label = "Lighting", inst = Lighting, depth = D.Lighting },
+					{ label = "SoundService", inst = SoundService, depth = D.SoundService },
+					{ label = "StarterGui", inst = StarterGui, depth = D.StarterGui },
+					{ label = "StarterPlayer", inst = StarterPlayer, depth = D.StarterPlayer },
+					{ label = "StarterPack", inst = StarterPack, depth = D.StarterPack },
+					{ label = "Teams", inst = Teams, depth = D.Teams },
+					{ label = "Chat", inst = ChatService, depth = D.Chat },
+					{ label = "TextChatService", inst = TextChatService, depth = D.TextChatService },
+					{ label = "MaterialService", inst = MaterialService, depth = D.MaterialService },
+				}
+				if LocalPlayer then
+					table.insert(targets, { label = "LocalPlayer", inst = LocalPlayer, depth = D.LocalPlayer, skip = pg })
+				end
+				if pg then
+					table.insert(targets, { label = "PlayerGui", inst = pg, depth = D.PlayerGui })
+				end
+
+				for _, item in ipairs(targets) do
+					if item.inst then
+						local depth = item.depth + depthBoost
+						pushStatus(string.format("กำลังบันทึก %s (depth=%d)...", item.label, depth))
+						add("-- ==========================================")
+						add(string.format("-- SECTION: %s (maxDepth=%d)", item.label, depth))
+						add("-- ==========================================")
+						local count = dumpStructure(item.inst, depth, writer, function(st) dumpBtn.Text = st end, item.skip, item.seen)
+						add(string.format("-- END: %s (%d items)", item.label, count))
+						add("")
+						pushStatus(string.format("บันทึก %s แล้ว (%d รายการ)", item.label, count), Color3.fromRGB(140, 210, 255))
+						if item.seen and sweepIdx > 1 then
+							runStreamSweep(SWEEP_PRESETS[sweepIdx], item.seen, writer, pushStatus, function(st) dumpBtn.Text = st end)
+						end
+						task.wait(0.05)
+					end
+				end
+
+				-- Nil instances
+				if hasNilInstances then
+					local okN, nilList = pcall(getnilinstances)
+					if okN and type(nilList) == "table" and #nilList > 0 then
+						add("-- ==========================================")
+						add(string.format("-- SECTION: NIL INSTANCES (%d roots, แสดงสูงสุด %d, depth=3)", #nilList, DUMP_CONFIG.NilRootLimit))
+						add("-- ==========================================")
+						local c = 0
+						for i, inst in ipairs(nilList) do
+							if i > DUMP_CONFIG.NilRootLimit then break end
+							c += dumpStructure(inst, 3, writer, nil, nil, nil)
+						end
+						add(string.format("-- END: NIL INSTANCES (%d items)", c))
+						add("")
+						pushStatus(string.format("บันทึก nil instances แล้ว (%d)", c), Color3.fromRGB(140, 210, 255))
+					end
+				end
+
+				-- รายชื่อสคริปต์ + Remotes
+				local scriptPaths, remotePaths = {}, {}
+				local scanIdx = 0
+				for _, d in ipairs(game:GetDescendants()) do
+					scanIdx += 1
+					if scanIdx % 300 == 0 then task.wait(0.02) end
+					if d:IsA("LuaSourceContainer") then
+						table.insert(scriptPaths, string.format("-- [%s] %s", d.ClassName, getPath(d)))
+					elseif d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent") or d:IsA("BindableEvent") or d:IsA("BindableFunction") then
+						table.insert(remotePaths, string.format("-- [%s] %s", d.ClassName, getPath(d)))
+					end
+				end
+				add("-- ==========================================")
+				add("-- SCRIPTS LIST (" .. tostring(#scriptPaths) .. ")")
+				add("-- ==========================================")
+				for _, sp in ipairs(scriptPaths) do add(sp) end
+				add("")
+				add("-- ==========================================")
+				add("-- REMOTES / BINDABLES (" .. tostring(#remotePaths) .. ")")
+				add("-- ==========================================")
+				for _, rp in ipairs(remotePaths) do add(rp) end
+				add("")
+				pushStatus(string.format("บันทึกรายชื่อสคริปต์ %d / Remotes %d", #scriptPaths, #remotePaths), Color3.fromRGB(255, 215, 110))
+
+				dumpBtn.Text = "REMOTE MAP..."
+				dumpRemoteConnections(add, pushStatus)
+
+				-- สรุป Attribute / Tag ทั้งแมพ
+				local function summarize(title, tbl)
+					local arr = {}
+					for k, st in pairs(tbl) do table.insert(arr, { k = tostring(k), st = st }) end
+					table.sort(arr, function(a, b) return a.st.n > b.st.n end)
+					add("-- ==========================================")
+					add(string.format("-- %s (%d ชนิด)", title, #arr))
+					add("-- ==========================================")
+					for i, e in ipairs(arr) do
+						if i > 400 then
+							add("-- ...")
+							break
+						end
+						add(string.format("-- x%d  %s   ตัวอย่าง: %s", e.st.n, e.k, tostring(e.st.ex)))
+					end
+					add("")
+				end
+				summarize("ATTRIBUTE KEYS SUMMARY", attrStats)
+				summarize("COLLECTIONSERVICE TAGS SUMMARY", tagStats)
+
+				local okW, errW = writer:finish()
+				if okW then
+					pushStatus("บันทึกโครงสร้างสำเร็จ: " .. baseName .. ".lua", Color3.fromRGB(100, 255, 140))
+				else
+					pushStatus("บันทึกโครงสร้างไม่สำเร็จ: " .. tostring(errW), Color3.fromRGB(255, 95, 95))
+				end
+
+				-- ซอร์สโค้ด
+				local modeKey = scriptModes[scriptIdx].key
+				if modeKey ~= "LIST" then
+					if not hasDecompile then
+						pushStatus("ข้ามซอร์ส: Executor ไม่มี decompile", Color3.fromRGB(255, 95, 95))
+					else
+						local keywords = {}
+						for token in string.gmatch(filterBox.Text, "[^,]+") do
+							token = token:gsub("^%s+", ""):gsub("%s+$", "")
+							if token ~= "" then table.insert(keywords, string.lower(token)) end
+						end
+						if modeKey == "FILTER" and #keywords == 0 then
+							pushStatus("โหมด FILTER แต่ช่องคำกรองว่าง -- ข้ามซอร์ส", Color3.fromRGB(255, 215, 110))
+						else
+							dumpBtn.Text = "SCANNING SCRIPTS..."
+							local list = selectScripts(modeKey, keywords)
+							pushStatus(string.format("เจอสคริปต์ที่จะ decompile %d ไฟล์ (%s)", #list, modeKey), Color3.fromRGB(255, 215, 110))
+
+							local fileNo = 0
+							local srcWriter = nil
+							local okCount, failCount, dupCount = 0, 0, 0
+							local seenSrc = {}
+							local index = createWriter(baseName .. "_ScriptsIndex.lua")
+							index:add("-- Scripts index | " .. gameName .. " | mode=" .. modeKey .. " | " .. os.date("%Y-%m-%d %H:%M:%S"))
+							index:add("-- รูปแบบ: STATUS | Class | Path | lines | ไฟล์ part")
+							local function openChunk()
+								fileNo += 1
+								srcWriter = createWriter(string.format("%s_Scripts_%02d.lua", baseName, fileNo))
+								srcWriter:add("-- Script sources part " .. fileNo .. " | " .. gameName .. " | " .. os.date("%Y-%m-%d %H:%M:%S"))
+								srcWriter:add("")
+							end
+							openChunk()
+							for i, entry in ipairs(list) do
+								dumpBtn.Text = string.format("SRC %d/%d", i, #list)
+								local src, ok = decompileWithTimeout(entry.inst, DUMP_CONFIG.DecompileTimeout)
+								local status
+								if ok then
+									local key = tostring(#src) .. ":" .. string.sub(src, 1, 160) .. string.sub(src, -160)
+									local first = seenSrc[key]
+									if first then
+										dupCount += 1
+										status = "DUP"
+										srcWriter:add("--[[ [" .. entry.class .. "] " .. entry.path .. " ]]")
+										srcWriter:add("-- (ซอร์สเหมือนกับ " .. first .. ")")
+										srcWriter:add("")
+										index:add(string.format("DUP  | %s | %s | -> %s", entry.class, entry.path, first))
+									else
+										seenSrc[key] = entry.path
+										okCount += 1
+										local _, nl = string.gsub(src, "\n", "")
+										srcWriter:add(string.format("--[[ [%s] %s | lines=%d ]]", entry.class, entry.path, nl + 1))
+										srcWriter:add(src)
+										srcWriter:add("")
+										index:add(string.format("OK   | %s | %s | %d | part %02d", entry.class, entry.path, nl + 1, fileNo))
+									end
+								else
+									failCount += 1
+									local extra = ""
+									if hasBytecode then
+										local okB, bc = pcall(getscriptbytecode, entry.inst)
+										if okB and type(bc) == "string" then extra = " | bytecode=" .. tostring(#bc) .. " bytes" end
+									end
+									srcWriter:add("--[[ [" .. entry.class .. "] " .. entry.path .. " ]]")
+									srcWriter:add(src .. extra)
+									srcWriter:add("")
+									index:add(string.format("FAIL | %s | %s | %s%s", entry.class, entry.path, src, extra))
+								end
+								if srcWriter.bytes >= DUMP_CONFIG.SourceChunkBytes then
+									srcWriter:finish()
+									openChunk()
+								end
+								if i % 10 == 0 then task.wait() end
+							end
+							srcWriter:finish()
+							index:finish()
+							pushStatus(string.format("ซอร์สเสร็จ: สำเร็จ %d / ซ้ำ %d / ล้มเหลว %d -> %d ไฟล์ (%s_Scripts_NN.lua + _ScriptsIndex.lua)", okCount, dupCount, failCount, fileNo, baseName), Color3.fromRGB(100, 255, 140))
+						end
+					end
+				end
+
+				-- โมดูล
+				if modulesOn then
+					dumpBtn.Text = "MODULES..."
+					local loadedSet = buildLoadedSet()
+					local all = selectScripts("GAME", {})
+					local mods = {}
+					for _, e in ipairs(all) do
+						if e.class == "ModuleScript" then table.insert(mods, e) end
+					end
+					local mw = createWriter(baseName .. "_Modules.lua")
+					mw:add("-- Module return values | " .. gameName .. " | " .. os.date("%Y-%m-%d %H:%M:%S"))
+					mw:add("-- " .. (loadedSet and "require เฉพาะโมดูลที่ถูกโหลดแล้ว (ไม่มีผลข้างเคียง)" or "executor ไม่มี getloadedmodules -- require ทุกโมดูลของเกม"))
+					mw:add("")
+					local okM, skipM, failM = 0, 0, 0
+					for i, e in ipairs(mods) do
+						dumpBtn.Text = string.format("MOD %d/%d", i, #mods)
+						if loadedSet and not loadedSet[e.inst] then
+							skipM += 1
+						else
+							local okR, res = requireWithTimeout(e.inst, DUMP_CONFIG.RequireTimeout)
+							if okR then
+								okM += 1
+								local text = serMod(res, 0, {}, { lines = DUMP_CONFIG.ModuleMaxLines })
+								mw:add("-- MODULE: " .. e.path .. "  (" .. typeof(res) .. ")")
+								mw:add("return " .. text)
+								mw:add("")
+							else
+								failM += 1
+								mw:add("-- MODULE: " .. e.path .. "  require ล้มเหลว: " .. tostring(res))
+								mw:add("")
+							end
+						end
+						if i % 5 == 0 then task.wait() end
+					end
+					mw:finish()
+					pushStatus(string.format("Modules: สำเร็จ %d / ข้าม(ยังไม่โหลด) %d / ล้มเหลว %d -> %s_Modules.lua", okM, skipM, failM, baseName), Color3.fromRGB(100, 255, 140))
+				end
+
+				pushStatus("เสร็จสิ้น", Color3.fromRGB(100, 255, 140))
+			end)
+			if not okRun then
+				pushStatus("เกิดข้อผิดพลาด: " .. tostring(errRun), Color3.fromRGB(255, 95, 95))
+			end
+			finish()
+		end)
+	end)
+
+	pushStatus("พร้อมใช้งาน -- DUMPER = โครงสร้าง(+ซอร์สตามโหมด+โมดูล) | SPY LOG = จับข้อมูลสดตอนเล่น")
+	pushStatus("แนะนำ: Source: GAME + Modules: ON แล้วกด DUMPER ที่หน้าเล่นจริง (ตอนอยู่ในแมพ/มีตัวละคร)", Color3.fromRGB(190, 165, 255))
+	if not hasDecompile then pushStatus("คำเตือน: ไม่มี decompile (ดึงซอร์สไม่ได้)", Color3.fromRGB(255, 215, 110)) end
+	if not hasHookMeta then pushStatus("คำเตือน: ไม่มี hookmetamethod (SPY จะไม่เห็น Remote ขาออก)", Color3.fromRGB(255, 215, 110)) end
+	if not hasGetConnections then pushStatus("คำเตือน: ไม่มี getconnections (Remote map จะว่าง)", Color3.fromRGB(255, 215, 110)) end
+end
+
+buildMobileUI()
